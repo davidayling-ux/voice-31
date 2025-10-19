@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Voice Practice — Auto-Grade & PDF</title>
+
+<!-- jsPDF CDN for PDF generation -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial; background:#f7f9fc; color:#111; padding:18px;}
+  .container{max-width:920px;margin:0 auto;}
+  h1{font-size:20px;margin:0 0 12px;}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;}
+  button{padding:8px 12px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;cursor:pointer;}
+  button.primary{background:#0d6efd;color:#fff;border-color:#0d6efd;}
+  button:disabled{opacity:.5;cursor:not-allowed;}
+  .word-box{font-size:36px;font-weight:700;margin:14px 0;padding:18px;border:1px dashed #e2e8f0;border-radius:10px;background:#fff;}
+  .status{margin-top:8px;font-weight:600;}
+  .meta{margin-top:10px;}
+  .pill{display:inline-block;padding:6px 10px;border-radius:999px;background:#f1f5f9;border:1px solid #e2e8f0;}
+  audio{width:100%; margin-top:10px;}
+  table{width:100%;border-collapse:collapse;margin-top:14px}
+  th,td{border:1px solid #e6eef6;padding:8px;text-align:left;font-size:14px;background:#fff}
+  th{background:#f3f4f6}
+  label{display:block;margin-top:8px;font-size:14px}
+  input[type=text], input[type=email]{width:100%; padding:8px;border-radius:6px;border:1px solid #cbd5e1}
+  .warning{background:#fffbeb;border:1px solid #f5e1a4;padding:10px;border-radius:6px;margin-top:10px}
+  .success{color:green;font-weight:700}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Voice Reading Practice — Auto-Graded</h1>
+
+  <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
+    <div class="pill" id="progressPill">Word 1 of 5</div>
+    <div style="flex:1; min-width:260px;">
+      <label for="studentName">Name</label>
+      <input id="studentName" type="text" placeholder="Student name">
+      <label for="studentClass">Class</label>
+      <input id="studentClass" type="text" placeholder="Class / Section">
+      <label for="studentEmail">Email</label>
+      <input id="studentEmail" type="email" placeholder="student@example.com">
+    </div>
+  </div>
+
+  <div class="word-box" id="targetWord">algorithm</div>
+
+  <div class="controls">
+    <button id="btnListen">Listen (TTS)</button>
+    <button id="btnStart" class="primary">Start Recording</button>
+    <button id="btnStop" disabled>Stop</button>
+    <button id="btnPlay" disabled>Play</button>
+    <button id="btnRedo" disabled>Re-record</button>
+    <button id="btnNext" disabled>Next (only when score ≥ 80)</button>
+  </div>
+
+  <div class="status" id="status">Status: Idle</div>
+
+  <div class="meta" id="transcriptBox" style="display:none;">Recognized: <span id="recognizedText" style="font-weight:600"></span>
+    <span id="confSpan" class="pill" style="margin-left:8px;display:none;"></span>
+  </div>
+
+  <div id="scoreBox" style="margin-top:10px;font-size:18px;"></div>
+
+  <audio id="player" controls preload="metadata"></audio>
+
+  <div id="micInstructions" class="warning" style="display:none;">
+    Microphone blocked. Open this page in a new tab (HTTPS), click the lock icon → Microphone → Allow, and ensure OS privacy allows your browser to use the mic.
+  </div>
+
+  <div style="margin-top:18px;">
+    <button id="btnSubmit" disabled>Submit & Generate PDF</button>
+    <button id="btnReset">Reset Session</button>
+  </div>
+
+  <section id="summary" style="display:none; margin-top:18px;">
+    <h3>Session Summary</h3>
+    <table id="summaryTable">
+      <thead><tr><th>#</th><th>Word</th><th>Recognized</th><th>Confidence</th><th>Score</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</div>
+
+<script>
+/* ---------- Config ---------- */
+const words = ["algorithm","circuit","torque","voltage","resonance"];
+const lang = "en-IN";
+const blend = { textWeight: 0.7, confWeight: 0.3 }; // 70% text + 30% conf
+
+/* ---------- DOM ---------- */
+const targetEl = document.getElementById('targetWord');
+const progressPill = document.getElementById('progressPill');
+const statusEl = document.getElementById('status');
+const btnListen = document.getElementById('btnListen');
+const btnStart = document.getElementById('btnStart');
+const btnStop = document.getElementById('btnStop');
+const btnPlay = document.getElementById('btnPlay');
+const btnRedo = document.getElementById('btnRedo');
+const btnNext = document.getElementById('btnNext');
+const player = document.getElementById('player');
+const transcriptBox = document.getElementById('transcriptBox');
+const recognizedTextEl = document.getElementById('recognizedText');
+const confSpan = document.getElementById('confSpan');
+const scoreBox = document.getElementById('scoreBox');
+const micInstructions = document.getElementById('micInstructions');
+const btnSubmit = document.getElementById('btnSubmit');
+const btnReset = document.getElementById('btnReset');
+const summary = document.getElementById('summary');
+const summaryBody = document.querySelector('#summaryTable tbody');
+
+const nameInput = document.getElementById('studentName');
+const classInput = document.getElementById('studentClass');
+const emailInput = document.getElementById('studentEmail');
+
+/* ---------- State ---------- */
+let idx = 0;
+let stream = null;
+let recorder = null;
+let chunks = [];
+let recBlobUrl = null;
+let rec = null; // SpeechRecognition
+let asrFinal = null; // { text, conf }
+const results = new Array(words.length).fill(null).map((_,i) => ({ i:i+1, target: words[i], bestScore:0, text:'', conf:null, blobUrl:null }));
+
+/* ---------- Helpers ---------- */
+function setStatus(text){ statusEl.textContent = 'Status: ' + text; }
+function pickMime(){
+  const candidates = ["audio/webm;codecs=opus","audio/webm","audio/mp4"];
+  for(const t of candidates){ try { if(MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) return t; } catch(e){} }
+  return "";
+}
+function levenshtein(a,b){
+  a=(a||"").toLowerCase().trim(); b=(b||"").toLowerCase().trim();
+  if(!a.length) return b.length; if(!b.length) return a.length;
+  const dp = Array(b.length+1).fill(0).map((_,i)=>[i]);
+  for(let j=1;j<=a.length;j++) dp[0][j]=j;
+  for(let i=1;i<=b.length;i++){
+    for(let j=1;j<=a.length;j++){
+      const cost = a[j-1]===b[i-1]?0:1;
+      dp[i][j] = Math.min(dp[i-1][j]+1, dp[i][j-1]+1, dp[i-1][j-1]+cost);
+    }
+  }
+  return dp[b.length][a.length];
+}
+function similarity(a,b){
+  const maxLen = Math.max(a.length,b.length) || 1;
+  const dist = levenshtein(a,b);
+  return 1 - dist / maxLen;
+}
+function computeScore(recognized, target, conf){
+  const sim = similarity(recognized, target);
+  const c = Number.isFinite(conf) ? conf : 0.5;
+  const s = (blend.textWeight * sim + blend.confWeight * c) * 100;
+  return Math.round(s);
+}
+function setupASR(){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR) return null;
+  const r = new SR();
+  r.lang = lang;
+  r.continuous = false;
+  r.interimResults = true; // allow interim to increase chance of capturing words
+  r.maxAlternatives = 3;
+  r.onresult = (e) => {
+    // pick the last stable result from results
+    let text = '';
+    let conf = undefined;
+    for(let i=0;i<e.results.length;i++){
+      const res = e.results[i];
+      if(res && res[0]) { text = res[0].transcript; conf = typeof res[0].confidence === 'number' ? res[0].confidence : conf; }
+    }
+    asrFinal = { text: text.trim(), conf };
+  };
+  r.onerror = (e) => {
+    console.warn('ASR error', e.error);
+  };
+  // if onend fires unexpectedly, keep ASR object intact (we won't auto-restart here)
+  return r;
+}
+
+/* ---------- UI Flow ---------- */
+function updateUIForWord(){
+  targetEl.textContent = words[idx];
+  progressPill.textContent = `Word ${idx+1} of ${words.length}`;
+  transcriptBox.style.display = 'none';
+  recognizedTextEl.textContent = '';
+  confSpan.style.display = 'none';
+  scoreBox.textContent = `Best score: ${results[idx].bestScore}/100`;
+  scoreBox.style.color = results[idx].bestScore >= 80 ? 'green' : 'inherit';
+  player.src = results[idx].blobUrl || '';
+  btnPlay.disabled = !results[idx].blobUrl;
+  btnRedo.disabled = false;
+  btnNext.disabled = results[idx].bestScore < 80; // lock Next until >=80
+  setStatus('Idle — you may record. You may re-record unlimited times until score ≥ 80.');
+  micInstructions.style.display = 'none';
+  btnSubmit.disabled = !allWordsPassed();
+}
+
+/* ---------- Recording ---------- */
+async function startRecording(){
+  try{
+    asrFinal = null;
+    chunks = [];
+    recBlobUrl = null;
+    micInstructions.style.display = 'none';
+    setStatus('Requesting microphone permission...');
+    const mimeType = pickMime();
+    stream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    try { recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream); }
+    catch { recorder = new MediaRecorder(stream); }
+    recorder.ondataavailable = ev => { if(ev.data && ev.data.size) chunks.push(ev.data); };
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
+      recBlobUrl = URL.createObjectURL(blob);
+      player.src = recBlobUrl;
+      results[idx].blobUrl = recBlobUrl; // tentatively save last blob
+      btnPlay.disabled = false;
+    };
+    recorder.start();
+
+    // Start ASR while recording (if available)
+    rec = setupASR();
+    try { rec && rec.start(); } catch(e){ /* some browsers may throw if multiple starts */ }
+
+    btnStart.disabled = true;
+    btnStop.disabled = false;
+    setStatus('Recording... speak the target word clearly.');
+  }catch(err){
+    console.error('startRecording error', err);
+    setStatus('Microphone access denied or unavailable.');
+    micInstructions.style.display = 'block';
+  }
+}
+
+function stopRecording(){
+  try { if(recorder && recorder.state !== 'inactive') recorder.stop(); } catch {}
+  try { if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; } } catch {}
+  try { rec && rec.stop(); } catch {}
+  btnStop.disabled = true;
+  btnStart.disabled = false;
+  setStatus('Processing audio...');
+  setTimeout(evaluateRecording, 350); // give ASR a moment
+}
+
+/* ---------- Evaluate ---------- */
+function evaluateRecording(){
+  const target = words[idx];
+  const text = (asrFinal?.text || '').trim();
+  const conf = asrFinal?.conf;
+  const sc = text ? computeScore(text, target, conf) : 0;
+
+  // Update transcript UI
+  recognizedTextEl.textContent = text || '(no speech recognized)';
+  transcriptBox.style.display = 'block';
+  if(Number.isFinite(conf)){
+    confSpan.style.display = 'inline-block';
+    confSpan.textContent = `conf: ${(conf * 100).toFixed(0)}%`;
+  } else { confSpan.style.display = 'none'; }
+
+  // Keep best score (allow unlimited tries to improve)
+  if(sc > results[idx].bestScore){
+    results[idx].bestScore = sc;
+    results[idx].text = text || results[idx].text;
+    results[idx].conf = Number.isFinite(conf) ? conf : results[idx].conf;
+    // keep blob url as last produced recording
+    results[idx].blobUrl = recBlobUrl || results[idx].blobUrl;
+  }
+
+  // show score (current attempt and best)
+  scoreBox.textContent = `Attempt score: ${sc}/100 — Best: ${results[idx].bestScore}/100`;
+  scoreBox.style.color = results[idx].bestScore >= 80 ? 'green' : (results[idx].bestScore >= 50 ? 'orange' : 'red');
+
+  setStatus(results[idx].bestScore >= 80 ? 'Passed — you may move to next word.' : 'Below passing — re-record until score ≥ 80.');
+  btnNext.disabled = results[idx].bestScore < 80;
+  btnSubmit.disabled = !allWordsPassed();
+}
+
+/* ---------- Navigation ---------- */
+function nextWord(){
+  if(idx < words.length - 1){
+    idx++;
+    updateUIForWord();
+  } else {
+    setStatus('All words done. You may submit to generate PDF.');
+  }
+}
+
+function redo(){
+  // allow re-record immediately
+  player.src = results[idx].blobUrl || '';
+  btnPlay.disabled = !player.src;
+  btnRedo.disabled = false;
+  setStatus('Idle — re-record as many times as you need.');
+}
+
+/* ---------- Utilities ---------- */
+function allWordsPassed(){
+  return results.every(r => r.bestScore >= 80);
+}
+
+/* ---------- Submit & PDF ---------- */
+async function generatePdf(){
+  // validate fields
+  const name = (nameInput.value || '').trim();
+  const cls = (classInput.value || '').trim();
+  const email = (emailInput.value || '').trim();
+  if(!name || !cls || !email){
+    alert('Please enter Name, Class and Email before submitting.');
+    return;
+  }
+  if(!allWordsPassed()){
+    alert('All words must have score >= 80 to submit.');
+    return;
+  }
+
+  setStatus('Generating PDF...');
+
+  // Use jsPDF (loaded via CDN at top). Use the modern import style
+  try{
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF();
+
+    doc.setFontSize(14);
+    doc.text('Voice Practice — Score Report', 14, 18);
+    doc.setFontSize(11);
+    doc.text(`Name: ${name}`, 14, 28);
+    doc.text(`Class: ${cls}`, 14, 34);
+    doc.text(`Email: ${email}`, 14, 40);
+
+    // table header
+    let y = 52;
+    doc.setFontSize(11);
+    doc.text('No', 14, y);
+    doc.text('Word', 30, y);
+    doc.text('Recognized', 80, y);
+    doc.text('Confidence', 140, y);
+    doc.text('Score', 170, y);
+    y += 6;
+
+    // rows
+    results.forEach((r,i) => {
+      const recText = r.text || '-';
+      const confText = Number.isFinite(r.conf) ? (r.conf * 100).toFixed(0) + '%' : '-';
+      const scoreText = (r.bestScore ?? 0) + '/100';
+      if(y > 270){ doc.addPage(); y = 18; }
+      doc.text(String(i+1), 14, y);
+      doc.text(r.target, 30, y);
+      // wrap recognized text if too long
+      const lines = doc.splitTextToSize(recText, 50);
+      doc.text(lines, 80, y);
+      doc.text(confText, 140, y);
+      doc.text(scoreText, 170, y);
+      // estimate y: increase by number of lines * 6
+      y += Math.max(6, lines.length * 6);
+    });
+
+    // footer
+    doc.setFontSize(10);
+    doc.text(`Generated: ${new Date().toLocaleString()}`, 14, y + 10);
+
+    // download with filename
+    const fname = `${name.replace(/\s+/g,'_')}_voice_report.pdf`;
+    doc.save(fname);
+
+    setStatus('PDF generated and downloaded.');
+    // show summary table on page too
+    renderSummary();
+  }catch(e){
+    console.error(e);
+    alert('PDF generation failed: ' + (e && e.message));
+    setStatus('PDF generation failed.');
+  }
+}
+
+/* ---------- Render summary on page ---------- */
+function renderSummary(){
+  summary.style.display = 'block';
+  summaryBody.innerHTML = '';
+  results.forEach((r,i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${i+1}</td><td>${r.target}</td><td>${(r.text||'-')}</td><td>${Number.isFinite(r.conf) ? (r.conf*100).toFixed(0)+'%' : '-'}</td><td>${r.bestScore}/100</td>`;
+    summaryBody.appendChild(tr);
+  });
+}
+
+/* ---------- Events ---------- */
+btnStart.addEventListener('click', startRecording);
+btnStop.addEventListener('click', stopRecording);
+btnPlay.addEventListener('click', () => { if(player.src) player.play(); });
+btnRedo.addEventListener('click', () => { // allow immediate re-record; not clearing best score
+  setStatus('Ready to re-record. Press Start Recording.');
+  // keep previous blob available but allow new recording attempts
+});
+btnNext.addEventListener('click', () => { nextWord(); });
+btnListen.addEventListener('click', () => {
+  try{
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(words[idx]);
+    u.lang = lang;
+    window.speechSynthesis.speak(u);
+  }catch(e){ alert('Text-to-speech unavailable'); }
+});
+btnSubmit.addEventListener('click', generatePdf);
+btnReset.addEventListener('click', () => {
+  if(!confirm('Reset session? This will clear all recorded scores.')) return;
+  idx = 0;
+  for(let i=0;i<results.length;i++){ results[i] = { i:i+1, target: words[i], bestScore:0, text:'', conf:null, blobUrl:null }; }
+  updateUIForWord();
+  summary.style.display = 'none';
+  setStatus('Session reset.');
+});
+
+/* ---------- Init ---------- */
+updateUIForWord();
+
+/* Optional: detect permission state and show instructions if denied */
+(async function checkPerm(){
+  try{
+    if(navigator.permissions && navigator.permissions.query){
+      const s = await navigator.permissions.query({ name: 'microphone' });
+      if(s.state === 'denied') micInstructions.style.display = 'block';
+      s.onchange = () => { if(s.state === 'denied') micInstructions.style.display = 'block'; else micInstructions.style.display = 'none'; };
+    }
+  }catch(e){}
+})();
+</script>
+</body>
+</html>
